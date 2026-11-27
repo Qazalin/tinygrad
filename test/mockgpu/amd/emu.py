@@ -5,7 +5,7 @@
 #   arg=2: vmem - base address 0, INDEX offsets directly to host memory
 #   arg=3: lds - local data share
 #   arg=4: scratch - per-lane scratch memory
-import ctypes, functools, itertools, re, platform, struct, subprocess, tempfile, traceback
+import ctypes, functools, itertools, re, platform, subprocess, tempfile, traceback
 from typing import Any, Callable
 
 # Set/restore DAZ+FTZ (denormals-are-zero + flush-to-zero) to match RDNA3 default float mode
@@ -51,7 +51,7 @@ class _MXCSRContext:
     lib.set_fpcr(self._saved)
 
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc, rewrite_group, graph_rewrite, PatternMatcher, UPat
-from tinygrad.dtype import dtypes, DType, AddrSpace
+from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.engine.realize import compile_linear, link_linear, run_linear
 from tinygrad.codegen import to_program, to_program_config
@@ -285,49 +285,34 @@ def _int_clamp(op_name: str, srcs: dict) -> UOp | None:
     return (a + b < a).where(_c(0xFFFFFFFF), a + b)  # overflow -> MAX
   return None
 
-_SPECIAL_SCALAR_REGS = {
-  VCC_LO.offset: "vcc_lo", VCC_LO.offset + 1: "vcc_hi",
-  **{ttmp[i].offset: f"ttmp{i}" for i in range(16)},
-  124: "m0", 125: "m0",
-  EXEC_LO.offset: "exec_lo", EXEC_LO.offset + 1: "exec_hi",
-  SCC.offset: "scc",
-}
+_SPECIAL_SCALARS = {VCC_LO.offset: "vcc_lo", VCC_LO.offset+1: "vcc_hi", **{ttmp[i].offset: f"ttmp{i}" for i in range(16)},
+                    124: "m0", 125: "m0", EXEC_LO.offset: "exec_lo", EXEC_LO.offset+1: "exec_hi", SCC.offset: "scc"}
 _IMM_FIELDS = frozenset({'offset', 'offset0', 'offset1', 'ioffset', 'simm16', 'literal'})
 
 @functools.cache
 def _scalar_param(idx: int) -> UOp:
-  if 0 <= idx < 106: name = f"s{idx}"
-  elif idx in _SPECIAL_SCALAR_REGS: name = _SPECIAL_SCALAR_REGS[idx]
-  else: raise ValueError(f"invalid scalar register index: {idx}")
-  return UOp.param(-1, dtypes.u32, (1,), name=name, addrspace=AddrSpace.REG)
+  return UOp.param(-1, dtypes.u32, (1,), name=f"s{idx}" if 0 <= idx < 106 else _SPECIAL_SCALARS[idx], addrspace=AddrSpace.REG)
 
 @functools.cache
 def _vec_param(file: str, idx: int, wave_size: int) -> UOp:
   assert file in ('v', 'a') and 0 <= idx < 256, f"invalid vector register: {file}{idx}"
   return UOp.param(-1, dtypes.u32, (wave_size,), name=f"{file}{idx}", addrspace=AddrSpace.REG)
 
-def _inline_u32(off: int, literal: int | None = None) -> int:
-  if 128 <= off <= 192: return off - 128
-  if 193 <= off <= 208: return (64 - (off - 128)) & 0xFFFFFFFF
-  if off in F32_INLINE: return F32_INLINE[off]
-  if off == 255: return (literal or 0) & 0xFFFFFFFF
-  return 0
-
-def _inline_val(off: int, bits: int, literal: int | None = None, is_f64: bool = False, do_cast: bool = True) -> tuple[int, DType]:
+def _inline_val(off: int, bits: int = 32, literal: int | None = None, is_f64: bool = False, do_cast: bool = True) -> UOp:
+  if bits == 64 and off == 255: return _c((((literal or 0) & 0xFFFFFFFF) << 32) if is_f64 else ((literal or 0) & 0xFFFFFFFF), dtypes.uint64)
+  u = (off - 128) if 128 <= off <= 192 else ((64 - (off - 128)) & 0xFFFFFFFF) if 193 <= off <= 208 else \
+      F32_INLINE[off] if off in F32_INLINE else ((literal or 0) & 0xFFFFFFFF) if off == 255 else 0
+  v = _c(u)
   if bits == 64:
-    if off == 255: return (((literal or 0) & 0xFFFFFFFF) << 32) if is_f64 else ((literal or 0) & 0xFFFFFFFF), dtypes.uint64
-    if off in F32_INLINE:
-      return struct.unpack('<Q', struct.pack('<d', struct.unpack('<f', struct.pack('<I', F32_INLINE[off]))[0]))[0], dtypes.uint64
-    v = _inline_u32(off)
-    return (v - 0x100000000 if v >= 0x80000000 else v) & 0xFFFFFFFFFFFFFFFF, dtypes.uint64
-  u = _inline_u32(off, literal)
+    c64 = v.bitcast(dtypes.float32).cast(dtypes.float64) if off in F32_INLINE else v.cast(dtypes.int32).cast(dtypes.int64)
+    return c64.bitcast(dtypes.uint64).simplify()
   if bits == 16 and do_cast and off in F32_INLINE:
-    u = struct.unpack('<H', struct.pack('<e', struct.unpack('<f', struct.pack('<I', u))[0]))[0]
-  return u, dtypes.uint32
+    return v.bitcast(dtypes.float32).cast(dtypes.half).bitcast(dtypes.uint16).cast(dtypes.uint32).simplify()
+  return v
 
 class _VGPRMap(dict):
-  def __init__(self, ctx: '_Ctx'): self.ctx = ctx
-  def __getitem__(self, idx: int) -> UOp: return _vec_param('v', idx, self.ctx.wave_size)
+  def __init__(self, wave_size: int): self.wave_size = wave_size
+  def __missing__(self, idx: int) -> UOp: return _vec_param('v', idx, self.wave_size)
 
 class _Ctx:
   """Context for instruction compilation - holds buffers and helpers."""
@@ -339,8 +324,7 @@ class _Ctx:
 
   def __init__(self, inst_bits: int = 0, wave_size: int = 32):
     self.inst_bits, self._axis_id, self.wave_size = inst_bits, 0, wave_size
-    self.vgpr = _VGPRMap(self)
-    self.branch_cond: UOp | None = None
+    self.vgpr, self.branch_cond = _VGPRMap(wave_size), None
     self.imm_vals: dict[UOp, UOp] = {}
 
   def _alu_arg(self, val: UOp) -> UOp:
@@ -349,7 +333,7 @@ class _Ctx:
     return p
 
   def _reg_idx(self, u: UOp) -> int:
-    v = u.ssimplify() if not self.imm_vals else u.substitute(self.imm_vals).ssimplify()
+    v = (u.substitute(self.imm_vals) if self.imm_vals else u).ssimplify()
     assert isinstance(v, int), f"expected constant register index, got {v}"
     return v
 
@@ -367,21 +351,18 @@ class _Ctx:
     result = bit.reduce(lane, arg=Ops.ADD)
     return result & exec_mask if apply_exec else result
 
-  def inst_field(self, field) -> UOp:
-    lo, hi = field.lo, field.hi
-    val = (self.inst_bits >> lo) & ((1 << (hi - lo + 1)) - 1)
-    return self._alu_arg(_c(val)) if field.name in _IMM_FIELDS else _c(val)
+  def _field_val(self, field, signed: bool = False) -> UOp:
+    w = field.hi - field.lo + 1
+    val = (self.inst_bits >> field.lo) & ((1 << w) - 1)
+    if signed and val >= (1 << (w - 1)): val -= 1 << w
+    c = _c(val, dtypes.int if signed else dtypes.uint32)
+    return self._alu_arg(c) if field.name in _IMM_FIELDS else c
+  def inst_field(self, field) -> UOp: return self._field_val(field)
+  def inst_field_signed(self, field) -> UOp: return self._field_val(field, True)
 
   def optional_field(self, inst: Inst, name: str) -> UOp | None:
     """Extract a field that only exists on some instruction formats (e.g. 'literal', 'saddr'). None if absent."""
     return self.inst_field(getattr(type(inst), name)) if hasattr(type(inst), name) else None
-
-  def inst_field_signed(self, field) -> UOp:
-    lo, hi = field.lo, field.hi
-    val = (self.inst_bits >> lo) & ((1 << (hi - lo + 1)) - 1)
-    width = hi - lo + 1
-    if val >= (1 << (width - 1)): val -= (1 << width)
-    return self._alu_arg(_c(val, dtypes.int)) if field.name in _IMM_FIELDS else _c(val, dtypes.int)
 
   def rexec(self) -> UOp:
     """Read full EXEC mask (32-bit for RDNA, 64-bit for CDNA)."""
@@ -392,14 +373,13 @@ class _Ctx:
     if valid is not None and not self._reg_idx(valid): return _c(0)
     idx = self._reg_idx(reg)
     if self.wave_size == 32 and idx == 124: return self._alu_arg(_c(0))
-    if idx < 128 or idx in _SPECIAL_SCALAR_REGS: return self._alu_arg(_scalar_param(idx).index(_c(0, dtypes.int)).load())
-    return self._alu_arg(_c(_inline_u32(idx)))
+    if idx < 128 or idx in _SPECIAL_SCALARS: return self._alu_arg(_scalar_param(idx).index(_c(0, dtypes.int)).load())
+    return self._alu_arg(_inline_val(idx))
 
   def wsgpr_dyn(self, reg: UOp, val: UOp) -> UOp:
     """Write SGPR with dynamic register index. On RDNA, index 124 = NULL (writes discarded). On CDNA, index 124 = M0 (read/write)."""
     idx = self._reg_idx(reg)
-    if self.wave_size == 32 and idx == 124: return UOp.group()
-    return _scalar_param(idx).index(_c(0, dtypes.int)).store(val.cast(dtypes.uint32))
+    return UOp.group() if self.wave_size == 32 and idx == 124 else _scalar_param(idx).index(_c(0, dtypes.int)).store(val.cast(dtypes.uint32))
 
   def wmask(self, reg: UOp, val: UOp) -> list[UOp]:
     """Write a lane mask (VCC/EXEC). Splits into lo/hi for wave64."""
@@ -426,50 +406,32 @@ class _Ctx:
     if self.wave_size > 32: return _u64(self.rsgpr_dyn(reg), self.rsgpr_dyn(reg + _c(1)))
     return self.rsgpr_dyn(reg)
 
-  def rvgpr_dyn(self, reg: UOp, lane: UOp, valid: UOp | None = None) -> UOp:
-    """Read VGPR with dynamic register index."""
+  def rvgpr_dyn(self, reg: UOp, lane: UOp, valid: UOp | None = None, file: str = 'v') -> UOp:
     if valid is not None and not self._reg_idx(valid): return _c(0)
-    return _vec_param('v', self._reg_idx(reg), self.wave_size).index(lane.cast(dtypes.int)).load()
-
-  def wvgpr_dyn(self, reg: UOp, lane: UOp, val: UOp, exec_mask: UOp, after: UOp | None = None) -> UOp:
-    """Write VGPR with dynamic register index."""
-    buf = _vec_param('v', self._reg_idx(reg), self.wave_size)
+    return _vec_param(file, self._reg_idx(reg), self.wave_size).index(lane.cast(dtypes.int)).load()
+  def wvgpr_dyn(self, reg: UOp, lane: UOp, val: UOp, exec_mask: UOp, after: UOp | None = None, file: str = 'v') -> UOp:
+    buf = _vec_param(file, self._reg_idx(reg), self.wave_size)
     if after is not None: buf = buf.after(after)
     return buf.index(lane.cast(dtypes.int).valid(_lane_active(exec_mask, lane))).store(val.cast(dtypes.uint32))
-
   def raccvgpr_dyn(self, reg: UOp, lane: UOp, valid: UOp | None = None) -> UOp:
-    """Read ACCVGPR with dynamic register index (CDNA only)."""
-    if valid is not None and not self._reg_idx(valid): return _c(0)
-    return _vec_param('a' if self.wave_size == 64 else 'v', self._reg_idx(reg), self.wave_size).index(lane.cast(dtypes.int)).load()
-
+    return self.rvgpr_dyn(reg, lane, valid, 'a' if self.wave_size == 64 else 'v')
   def waccvgpr_dyn(self, reg: UOp, lane: UOp, val: UOp, exec_mask: UOp, after: UOp | None = None) -> UOp:
-    """Write ACCVGPR with dynamic register index (CDNA only)."""
-    buf = _vec_param('a' if self.wave_size == 64 else 'v', self._reg_idx(reg), self.wave_size)
-    if after is not None: buf = buf.after(after)
-    return buf.index(lane.cast(dtypes.int).valid(_lane_active(exec_mask, lane))).store(val.cast(dtypes.uint32))
+    return self.wvgpr_dyn(reg, lane, val, exec_mask, after=after, file='a' if self.wave_size == 64 else 'v')
 
   def rsrc_dyn(self, off: UOp, lane: UOp | None, bits: int = 32, literal: UOp | None = None, is_f64: bool = False, do_cast: bool = True) -> UOp:
-    """Read source operand with dynamic offset. Handles SGPR/inline constants (<256), VGPR (>=256).
-    If lane is None, only scalar access is supported (off must be < 256).
-    is_f64: True for F64 operations where 64-bit literals go in high 32 bits."""
     o = self._reg_idx(off)
     if o >= 256:
       assert lane is not None
-      vreg = _c(o - 256)
-      lo = self.rvgpr_dyn(vreg, lane)
-      return _u64(lo, self.rvgpr_dyn(vreg + _c(1), lane)) if bits == 64 else lo
-    if o == SCC.offset:
-      s = self.rsgpr_dyn(_c(SCC.offset))
-      return s.cast(dtypes.uint64) if bits == 64 else s
+      lo = self.rvgpr_dyn(_c(o - 256), lane)
+      return _u64(lo, self.rvgpr_dyn(_c(o - 255), lane)) if bits == 64 else lo
+    if o == SCC.offset: return (s := self.rsgpr_dyn(_c(SCC.offset))).cast(dtypes.uint64) if bits == 64 else s
     if self.wave_size == 32 and o == 124: return self._alu_arg(_c(0, dtypes.uint64 if bits == 64 else dtypes.u32))
     if o < 128:
-      if bits == 64:
-        lo = _scalar_param(o).index(_c(0, dtypes.int)).load()
-        hi = _c(0) if self.wave_size == 32 and o + 1 == 124 else _scalar_param(o + 1).index(_c(0, dtypes.int)).load()
-        return self._alu_arg(_u64(lo, hi))
-      return self.rsgpr_dyn(_c(o))
-    lit = self._reg_idx(literal) if literal is not None else None
-    return self._alu_arg(_c(*_inline_val(o, bits, lit, is_f64, do_cast)))
+      if bits != 64: return self.rsgpr_dyn(_c(o))
+      lo = _scalar_param(o).index(_c(0, dtypes.int)).load()
+      hi = _c(0) if self.wave_size == 32 and o + 1 == 124 else _scalar_param(o + 1).index(_c(0, dtypes.int)).load()
+      return self._alu_arg(_u64(lo, hi))
+    return self._alu_arg(_inline_val(o, bits, self._reg_idx(literal) if literal is not None else None, is_f64, do_cast))
 
   def scalar_stores(self, assigns: list[tuple[str, UOp]], sdst_reg: UOp, sdst_size: int = 1) -> list[UOp]:
     """Generate stores for scalar assigns with dynamic destination register (D0, SCC, EXEC, VCC)."""
@@ -1672,15 +1634,13 @@ def _compile_mem_op(inst: ir3.DS|ir3.FLAT|ir3.GLOBAL|ir3.SCRATCH|ir4.DS|ir4.VFLA
   mem_assigns = [(dest, val) for dest, val in assigns if not dest.startswith('RETURN_DATA')]
   if ret_assigns and mem_assigns:
     tmp = UOp.alloc((len(ret_assigns),), dtypes.uint64, 0, AddrSpace.REG)
-    tmp_stores = UOp.group(*(tmp.index(_c(i, dtypes.int)).store(v.bitcast(dtypes.uint64) if v.dtype.itemsize == 8
-                             else _val_to_bits(v).cast(dtypes.uint64)) for i, (_, v) in enumerate(ret_assigns)))
-    mem_stores = [s for dest, val in mem_assigns for s in make_stores(dest, val, lane, active, writes_return_data, tmp_stores)]
-    ret_after = UOp.group(*mem_stores) if mem_stores else tmp_stores
-    ret_stores = [s for i, (dest, val) in enumerate(ret_assigns)
-                  for s in make_stores(dest, tmp.after(tmp_stores).index(_c(i, dtypes.int)).load().cast(val.dtype)
-                                       if val.dtype in (dtypes.uint32, dtypes.int32, dtypes.uint64, dtypes.int64)
-                                       else tmp.after(tmp_stores).index(_c(i, dtypes.int)).load().cast(dtypes.uint32).bitcast(val.dtype),
-                                       lane, active, writes_return_data, ret_after)]
+    t_st = UOp.group(*(tmp.index(_c(i, dtypes.int)).store(v.bitcast(dtypes.uint64) if v.dtype.itemsize == 8
+                       else _val_to_u32(v).cast(dtypes.uint64)) for i, (_, v) in enumerate(ret_assigns)))
+    mem_stores = [s for dest, val in mem_assigns for s in make_stores(dest, val, lane, active, writes_return_data, t_st)]
+    t_rd, ret_after = tmp.after(t_st), UOp.group(*mem_stores) if mem_stores else t_st
+    ret_stores = [s for i, (dest, val) in enumerate(ret_assigns) for s in make_stores(
+      dest, t_rd.index(_c(i, dtypes.int)).load().cast(dtypes.uint64 if val.dtype.itemsize == 8 else dtypes.uint32).bitcast(val.dtype),
+      lane, active, writes_return_data, ret_after)]
     stores = mem_stores + ret_stores
   else:
     stores = [s for dest, val in assigns for s in make_stores(dest, val, lane, active, writes_return_data)]
@@ -1909,27 +1869,20 @@ def lift(code:bytes, arch:str, renderer:Renderer, dispatch:tuple, name:str="") -
   taken, fallthrough = [UOp.param(-1, dtypes.int, name=name, addrspace=AddrSpace.ALU) for name in ("taken", "fallthrough")]
   buffers:dict[UOp, tuple[UOp, int]] = {_Ctx.vmem:(_Ctx.vmem, 0), _Ctx.lds:(lds, 0),
                                         _Ctx.scratch:(scratch, scratch_size*wave_size), route:(routes, 1)}
-  def _region_blocks(regs:list[CFGRegion]) -> list[int]:
-    return [pc for r_pc, r_body in regs for pc in (_region_blocks(r_body) if r_body else [r_pc])]
   block_calls:dict[int, list[UOp]] = {}
-  for block_pc in _region_blocks(regions):
-    cond = UOp.const(True)
-    instructions = []
-    for off in cfg["blocks"][block_pc]:
+  for block_pc, offs in cfg["blocks"].items():
+    cond, instructions = UOp.const(True), []
+    for off in offs:
       call, branch_cond = instruction_call(insts[off], arch)
       if branch_cond is not None: cond = branch_cond
       if call is not None: instructions.append(call)
     if routed:
-      dsts = {kind:dst for dst,kind in cfg["paths"][block_pc].items()}
-      target = cond.where(taken, fallthrough) if len(dsts) == 2 else taken
+      target = cond.where(taken, fallthrough) if len(cfg["paths"][block_pc]) == 2 else taken
       instructions.append(lower_body(route[0].store(target).sink(arg=KernelInfo("emu_branch"))))
     block_calls[block_pc] = instructions
-  used_regs = {u for u in UOp.sink(*(a for cs in block_calls.values() for c in cs for a in c.src[1:])).toposort()
-               if u.op is Ops.PARAM and u.addrspace is AddrSpace.REG and u not in buffers}
-  next_slot = itertools.count(4)
-  for r in sorted(used_regs, key=lambda u: u.arg.name):
-    stride = int(r.shape[0])
-    buffers[r] = (UOp.alloc((n_waves*stride,), dtypes.u32, next(next_slot), AddrSpace.REG), stride)
+  for slot, r in enumerate(sorted({u for u in UOp.sink(*(a for cs in block_calls.values() for c in cs for a in c.src[1:])).toposort()
+                                   if u.op is Ops.PARAM and u.addrspace is AddrSpace.REG and u not in buffers}, key=lambda u: u.arg.name), 4):
+    buffers[r] = (UOp.alloc((n_waves*(s:=int(r.shape[0])),), dtypes.u32, slot, AddrSpace.REG), s)
   # set per wave registers
   gidx, gidy, gidz = wg%gx, (wg//gx)%gy, wg//(gx*gy)
   n_lanes = (total_threads-wave*wave_size).minimum(wave_size)
@@ -1945,16 +1898,13 @@ def lift(code:bytes, arch:str, renderer:Renderer, dispatch:tuple, name:str="") -
         sgpr_id += 1
   runtime_sgprs += [(EXEC_LO.offset, ((_c(1, dtypes.u64)<<n_lanes.minimum(32).cast(dtypes.u64))-1).cast(dtypes.u32))]
   if wave_size == 64: runtime_sgprs.append((EXEC_LO.offset+1, ((_c(1, dtypes.u64)<<(n_lanes-32).maximum(0).cast(dtypes.u64))-1).cast(dtypes.u32)))
-  init_stores:list[UOp] = []
-  if (v0_param := _vec_param('v', 0, wave_size)) in buffers:
-    lane = UOp.range(wave_size, 5, dtype=dtypes.int)
-    tid = wave*wave_size+lane
-    v0_wave = buffers[v0_param][0].shrink(((wave*wave_size, (wave+1)*wave_size),)).after(wg)
+  lane = UOp.range(wave_size, 5, dtype=dtypes.int)
+  tid = wave*wave_size+lane
+  init_stores = [buffers[sp][0].shrink(((wave, wave+1),)).after(wg).index(0).store(_c(v))
+                 for i,v in dict(runtime_sgprs).items() if (sp:=_scalar_param(i)) in buffers]
+  if (v0:=_vec_param('v', 0, wave_size)) in buffers:
+    v0_wave = buffers[v0][0].shrink(((wave*wave_size, (wave+1)*wave_size),)).after(wg)
     init_stores.append(v0_wave.index(lane.valid(tid<total_threads)).store((((tid//(lx*ly))<<20)|(((tid//lx)%ly)<<10)|(tid%lx)).cast(dtypes.u32)).end(lane))
-  for i, v in dict(runtime_sgprs).items():
-    if (s_param := _scalar_param(i)) in buffers:
-      s_wave = buffers[s_param][0].shrink(((wave, wave+1),)).after(wg)
-      init_stores.append(s_wave.index(0).store(_c(v)))
   init = UOp.group(*init_stores, wg)
   # construct CALL graph
   initialized = (routes.after(init).index(wave).store(0) if routed else UOp.group(init, wave)).end(wave)
