@@ -442,9 +442,10 @@ class _Ctx:
     if valid is not None and not self._reg_idx(valid): return _c(0)
     return _vec_param('a' if self.wave_size == 64 else 'v', self._reg_idx(reg), self.wave_size).index(lane.cast(dtypes.int)).load()
 
-  def waccvgpr_dyn(self, reg: UOp, lane: UOp, val: UOp, exec_mask: UOp) -> UOp:
+  def waccvgpr_dyn(self, reg: UOp, lane: UOp, val: UOp, exec_mask: UOp, after: UOp | None = None) -> UOp:
     """Write ACCVGPR with dynamic register index (CDNA only)."""
     buf = _vec_param('a' if self.wave_size == 64 else 'v', self._reg_idx(reg), self.wave_size)
+    if after is not None: buf = buf.after(after)
     return buf.index(lane.cast(dtypes.int).valid(_lane_active(exec_mask, lane))).store(val.cast(dtypes.uint32))
 
   def rsrc_dyn(self, off: UOp, lane: UOp | None, bits: int = 32, literal: UOp | None = None, is_f64: bool = False, do_cast: bool = True) -> UOp:
@@ -1626,7 +1627,7 @@ def _compile_mem_op(inst: ir3.DS|ir3.FLAT|ir3.GLOBAL|ir3.SCRATCH|ir4.DS|ir4.VFLA
       return _mem_store_bytes(m, val[0], val[1], active, data_bits)
     if dest.startswith('RETURN_DATA') and writes_return_data:
       write_gpr = ctx.waccvgpr_dyn if use_acc else ctx.wvgpr_dyn
-      _wdata = lambda r, v, l, e: write_gpr(r, l, v, e)  # noqa: E731  (arg order: reg, val, lane, exec)
+      _wdata = lambda r, v, l, e: write_gpr(r, l, v, e, after=mem_after)  # noqa: E731  (arg order: reg, val, lane, exec)
       if (m := re.match(r'RETURN_DATA\[(\d+)\s*:\s*(\d+)\]', dest)):
         bit_width, dword_idx = int(m.group(1)) - int(m.group(2)) + 1, int(m.group(2)) // 32
         return _write_val(bit_width, val, _wdata, vdst_reg + _c(dword_idx), lane, exec_mask)
@@ -1667,11 +1668,22 @@ def _compile_mem_op(inst: ir3.DS|ir3.FLAT|ir3.GLOBAL|ir3.SCRATCH|ir4.DS|ir4.VFLA
   writes_return_data = '_RTN' in op_name or (is_lds and (op_name.startswith('DS_LOAD') or op_name.startswith('DS_READ'))) or bool(is_atomic and glc)
   active = _lane_active(exec_mask, lane)
   if is_lds and 'D16' in op_name and writes_return_data: assigns = [('RETURN_DATA.b32', pcode_vars['RETURN_DATA'])]
-  ret_stores = [s for dest, val in assigns if dest.startswith('RETURN_DATA') for s in make_stores(dest, val, lane, active, writes_return_data)]
-  mem_after = UOp.group(*ret_stores) if ret_stores else None
-  mem_stores = [s for dest, val in assigns if not dest.startswith('RETURN_DATA')
-                for s in make_stores(dest, val, lane, active, writes_return_data, mem_after)]
-  stores = ret_stores + mem_stores
+  ret_assigns = [(dest, val) for dest, val in assigns if dest.startswith('RETURN_DATA') and writes_return_data]
+  mem_assigns = [(dest, val) for dest, val in assigns if not dest.startswith('RETURN_DATA')]
+  if ret_assigns and mem_assigns:
+    tmp = UOp.alloc((len(ret_assigns),), dtypes.uint64, 0, AddrSpace.REG)
+    tmp_stores = UOp.group(*(tmp.index(_c(i, dtypes.int)).store(v.bitcast(dtypes.uint64) if v.dtype.itemsize == 8
+                             else _val_to_bits(v).cast(dtypes.uint64)) for i, (_, v) in enumerate(ret_assigns)))
+    mem_stores = [s for dest, val in mem_assigns for s in make_stores(dest, val, lane, active, writes_return_data, tmp_stores)]
+    ret_after = UOp.group(*mem_stores) if mem_stores else tmp_stores
+    ret_stores = [s for i, (dest, val) in enumerate(ret_assigns)
+                  for s in make_stores(dest, tmp.after(tmp_stores).index(_c(i, dtypes.int)).load().cast(val.dtype)
+                                       if val.dtype in (dtypes.uint32, dtypes.int32, dtypes.uint64, dtypes.int64)
+                                       else tmp.after(tmp_stores).index(_c(i, dtypes.int)).load().cast(dtypes.uint32).bitcast(val.dtype),
+                                       lane, active, writes_return_data, ret_after)]
+    stores = mem_stores + ret_stores
+  else:
+    stores = [s for dest, val in assigns for s in make_stores(dest, val, lane, active, writes_return_data)]
 
   # FLAT/GLOBAL/SCRATCH: collect VDATA slices for loads
   if not is_lds and not is_atomic:

@@ -598,13 +598,15 @@ class Parser:
     return self.postfix()
 
   def postfix(self) -> UOp:
+    var_name = self.peek().val if self.at('IDENT') and self.peek().val in self.vars and self.peek().val not in self.funcs else None
     base = self.primary()
     while True:
       if self.try_eat('DOT'):
         field = self.eat('IDENT').val
         base = self._handle_dot(base, field)
       elif self.at('LBRACKET'):
-        base = self._handle_bracket(base)
+        base = self._handle_bracket(base, var_name)
+        var_name = None
       elif self.at('LBRACE'):
         base = self._handle_brace_index(base)
       else:
