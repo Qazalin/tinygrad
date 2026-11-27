@@ -334,7 +334,7 @@ class TestConcatWidthParsing(unittest.TestCase):
       self.assertIs(parsed.simplify(), UOp.const(expected, dtypes.uint32))
 
   def test_permlane64_wave64_pcode_indices(self):
-    vgpr = UOp.param(0, dtypes.uint32, 256)
+    vgpr = {i: UOp.param(i, dtypes.uint32, 64) for i in range(4)}
     srcs = {
       'SRC0': UOp.const(0, dtypes.uint32),
       'VDST': UOp.const(1, dtypes.uint32),
@@ -355,8 +355,8 @@ class TestConcatWidthParsing(unittest.TestCase):
 
     _, assigns = parse_pcode(PCODE[VOP1Op.V_PERMLANE64_B32_E32], srcs)
     self.assertEqual(len(assigns), 64)
-    for lane, (dst_idx, src_idx) in {0: (64, 32), 31: (95, 63), 32: (96, 0), 63: (127, 31)}.items():
-      self.assertIs(assigns[lane][1][0].simplify(), UOp.const(dst_idx, dtypes.uint32))  # type: ignore[index]
+    for lane, (dst_lane, src_idx) in {0: (0, 32), 31: (31, 63), 32: (32, 0), 63: (63, 31)}.items():
+      self.assertIs(assigns[lane][1][0].simplify(), vgpr[1].index(UOp.const(dst_lane, dtypes.uint32)))  # type: ignore[index]
       check_load_idx(assigns[lane][1][1], src_idx)  # type: ignore[index]
 
 class TestAllPcode(unittest.TestCase):

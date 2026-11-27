@@ -1,6 +1,6 @@
 # Tokenizer-based expression parser for AMD pcode
 import ast, itertools, operator, re
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 _BINOPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.FloorDiv: operator.floordiv,
            ast.Mod: operator.mod, ast.LShift: operator.lshift, ast.RShift: operator.rshift,
@@ -20,8 +20,8 @@ from tinygrad.uop.ops import Ops, UOp
 from tinygrad.codegen.decomp.dtype import f2f
 from tinygrad.codegen.decomp.transcendental import exponent_bias
 
-# Type alias for vars dict: stores UOps and tuples for lambda definitions
-VarVal = UOp | tuple[str, list[str], str]
+# Type alias for vars dict: stores UOps, tuples for lambda definitions, and dicts for per-register VGPR maps
+VarVal = UOp | tuple[str, list[str], str] | dict[int, UOp]
 
 def _const(dt, v): return UOp.const(v, dt)
 def _single_value(v: UOp): return v.vmin if v.vmin == v.vmax else None
@@ -652,8 +652,8 @@ class Parser:
         self.eat('RBRACKET')
         vgpr = self.vars.get('_vgpr')
         if vgpr is None: return _u32(0)
-        ws = self.vars.get('_wave_size', 32)
-        return vgpr.index(_to_u32(reg) * _u32(ws) + _to_u32(lane)).load()
+        assert isinstance(vgpr, dict)
+        return vgpr[reg.simplify().val].index(_to_u32(lane)).load()
       if self.try_eat('LPAREN'):
         args = self._parse_args()
         self.eat('RPAREN')
@@ -1158,9 +1158,9 @@ def parse_block(lines: list[str], start: int, env: dict[str, VarVal], funcs: dic
           if j < len(toks) and toks[j].type == 'EQUALS': j += 1
           ln = parse_tokens(lane_toks, env, funcs)
           rg, val = parse_tokens(reg_toks, env, funcs), parse_tokens(toks[j:], env, funcs)
-          ws = env.get('_wave_size', 32)
-          vgpr_idx = _to_u32(rg) * _u32(ws) + _to_u32(ln)
-          if assigns is not None:
+          vgpr = env.get('_vgpr')
+          if assigns is not None and isinstance(vgpr, dict):
+            vgpr_idx = vgpr[rg.simplify().val].index(_to_u32(ln))
             assigns.append((f'VGPR[{_tok_str(lane_toks)}][{_tok_str(reg_toks)}][{hi_val}:{lo_val}]', (vgpr_idx, val, _u32(hi_val), _u32(lo_val))))
           i += 1
           continue
@@ -1168,9 +1168,8 @@ def parse_block(lines: list[str], start: int, env: dict[str, VarVal], funcs: dic
         if j < len(toks) and toks[j].type == 'EQUALS': j += 1
         ln = parse_tokens(lane_toks, env, funcs)
         rg, val = parse_tokens(reg_toks, env, funcs), parse_tokens(toks[j:], env, funcs)
-        if assigns is not None:
-          ws = env.get('_wave_size', 32)
-          assigns.append((f'VGPR[{_tok_str(lane_toks)}][{_tok_str(reg_toks)}]', (_to_u32(rg) * _u32(ws) + _to_u32(ln), val)))
+        if assigns is not None and isinstance(vgpr := env.get('_vgpr'), dict):
+          assigns.append((f'VGPR[{_tok_str(lane_toks)}][{_tok_str(reg_toks)}]', (vgpr[rg.simplify().val].index(_to_u32(ln)), val)))
         i += 1
         continue
 
@@ -1426,8 +1425,8 @@ def parse_block(lines: list[str], start: int, env: dict[str, VarVal], funcs: dic
 def parse_expr(expr: str, env: dict[str, VarVal], funcs: dict | None = None) -> UOp:
   return parse_tokens(tokenize(expr.strip().rstrip(';')), env, funcs)
 
-def parse_pcode(pcode: str, srcs: dict[str, UOp | int] | None = None, funcs: dict | None = None) -> tuple[dict, list]:
-  env: dict = srcs.copy() if srcs else {}
+def parse_pcode(pcode: str, srcs: Mapping[str, UOp | int | dict[int, UOp]] | None = None, funcs: dict | None = None) -> tuple[dict, list]:
+  env: dict = dict(srcs) if srcs else {}
   assigns: list[tuple[str, UOp]] = []
   lines: list[str] = []
   blocks: list[str] = []
