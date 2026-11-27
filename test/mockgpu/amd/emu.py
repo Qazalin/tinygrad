@@ -1867,8 +1867,7 @@ def lift(code:bytes, arch:str, renderer:Renderer, dispatch:tuple, name:str="") -
   active = UOp.alloc((1,), dtypes.bool, 3, AddrSpace.REG)
   route = _ROUTE
   taken, fallthrough = [UOp.param(-1, dtypes.int, name=name, addrspace=AddrSpace.ALU) for name in ("taken", "fallthrough")]
-  buffers:dict[UOp, tuple[UOp, int]] = {_Ctx.vmem:(_Ctx.vmem, 0), _Ctx.lds:(lds, 0),
-                                        _Ctx.scratch:(scratch, scratch_size*wave_size), route:(routes, 1)}
+  buffers = {_Ctx.vmem:(_Ctx.vmem, 0), _Ctx.lds:(lds, 0), _Ctx.scratch:(scratch, scratch_size*wave_size), route:(routes, 1)}
   block_calls:dict[int, list[UOp]] = {}
   for block_pc, offs in cfg["blocks"].items():
     cond, instructions = UOp.const(True), []
