@@ -1630,20 +1630,13 @@ def _compile_mem_op(inst: ir3.DS|ir3.FLAT|ir3.GLOBAL|ir3.SCRATCH|ir4.DS|ir4.VFLA
   writes_return_data = '_RTN' in op_name or (is_lds and (op_name.startswith('DS_LOAD') or op_name.startswith('DS_READ'))) or bool(is_atomic and glc)
   active = _lane_active(exec_mask, lane)
   if is_lds and 'D16' in op_name and writes_return_data: assigns = [('RETURN_DATA.b32', pcode_vars['RETURN_DATA'])]
-  ret_assigns = [(dest, val) for dest, val in assigns if dest.startswith('RETURN_DATA') and writes_return_data]
-  mem_assigns = [(dest, val) for dest, val in assigns if not dest.startswith('RETURN_DATA')]
-  if ret_assigns and mem_assigns:
-    tmp = UOp.alloc((len(ret_assigns),), dtypes.uint64, 0, AddrSpace.REG)
-    t_st = UOp.group(*(tmp.index(_c(i, dtypes.int)).store(v.bitcast(dtypes.uint64) if v.dtype.itemsize == 8
-                       else _val_to_u32(v).cast(dtypes.uint64)) for i, (_, v) in enumerate(ret_assigns)))
-    mem_stores = [s for dest, val in mem_assigns for s in make_stores(dest, val, lane, active, writes_return_data, t_st)]
-    t_rd, ret_after = tmp.after(t_st), UOp.group(*mem_stores) if mem_stores else t_st
-    ret_stores = [s for i, (dest, val) in enumerate(ret_assigns) for s in make_stores(
-      dest, t_rd.index(_c(i, dtypes.int)).load().cast(dtypes.uint64 if val.dtype.itemsize == 8 else dtypes.uint32).bitcast(val.dtype),
-      lane, active, writes_return_data, ret_after)]
-    stores = mem_stores + ret_stores
-  else:
-    stores = [s for dest, val in assigns for s in make_stores(dest, val, lane, active, writes_return_data)]
+  if writes_return_data and any(not d.startswith('RETURN_DATA') for d, _ in assigns) and \
+     (tmps := [(UOp.alloc((1,), v.dtype, i, AddrSpace.REG), d, v) for i, (d, v) in enumerate(assigns) if d.startswith('RETURN_DATA')]):
+    t_st = UOp.group(*(t[0].store(v) for t, _, v in tmps))
+    mem_stores = [s for d, v in assigns if not d.startswith('RETURN_DATA') for s in make_stores(d, v, lane, active, writes_return_data, t_st)]
+    ret_after = UOp.group(*mem_stores) if mem_stores else t_st
+    stores = mem_stores + [s for t, d, _ in tmps for s in make_stores(d, t.after(t_st)[0].load(), lane, active, writes_return_data, ret_after)]
+  else: stores = [s for d, v in assigns for s in make_stores(d, v, lane, active, writes_return_data)]
 
   # FLAT/GLOBAL/SCRATCH: collect VDATA slices for loads
   if not is_lds and not is_atomic:
