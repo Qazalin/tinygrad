@@ -1,6 +1,6 @@
 # Tokenizer-based expression parser for AMD pcode
 import ast, itertools, operator, re
-from typing import Any, Callable, Mapping
+from typing import Any, Callable
 
 _BINOPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.FloorDiv: operator.floordiv,
            ast.Mod: operator.mod, ast.LShift: operator.lshift, ast.RShift: operator.rshift,
@@ -1427,8 +1427,8 @@ def parse_block(lines: list[str], start: int, env: dict[str, VarVal], funcs: dic
 def parse_expr(expr: str, env: dict[str, VarVal], funcs: dict | None = None) -> UOp:
   return parse_tokens(tokenize(expr.strip().rstrip(';')), env, funcs)
 
-def parse_pcode(pcode: str, srcs: Mapping[str, UOp | int | dict[int, UOp]] | None = None, funcs: dict | None = None) -> tuple[dict, list]:
-  env: dict = dict(srcs) if srcs else {}
+def parse_pcode(pcode: str, srcs: dict[str, UOp | int] | None = None, funcs: dict | None = None) -> tuple[dict, list]:
+  env: dict = srcs.copy() if srcs else {}
   assigns: list[tuple[str, UOp]] = []
   lines: list[str] = []
   blocks: list[str] = []
