@@ -10,7 +10,7 @@ from extra.gemm.amd_asm_matmul import Kernel
 def get_prg(k:Kernel, n_waves:int=1) -> UOp:
   insts = k.finalize()
   renderer = Device["NULL"].renderer
-  return to_program(lift(b"".join(x.to_bytes() for x in insts), "rdna3", renderer, (1, 1, 1, 32*n_waves, 1, 1, 0x19c, 0), "test_emu"), renderer)
+  return to_program(lift(b"".join(x.to_bytes() for x in insts), "rdna3", (1, 1, 1, 32*n_waves, 1, 1, 0x19c, 0), "test_emu"), renderer)
 
 def dedup_body(lst): return dedup([u.body for u in lst])
 
