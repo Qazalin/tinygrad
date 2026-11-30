@@ -1934,7 +1934,7 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
         end = emit_block(pc, end, scopes)
     return end
 
-  ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(_Ctx.vmem, arg=KernelInfo(name=name))
+  ret = emit_dispatch(regions, (wg,), initialized).end(wg).sink(arg=KernelInfo(name=name))
   ret = graph_rewrite(ret, pm_remove_native, name="remove native", enter_calls=True)
   return ret
 
