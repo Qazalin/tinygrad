@@ -230,14 +230,19 @@ def to_imm(c:UOp) -> UOp|None:
 # operand is NaN, so a NaN reads as "below" and as "equal", and it clears sign and overflow, so nothing reads as "less"
 def cmp(x:UOp) -> UOp:
   if x.src[0].dtype in dtypes.floats: raise RuntimeError(f"no flag compare for {x.src[0].dtype}, a float gate must be a mask")
-  return UOp.ins(X86Ops.CMP, x.src, dtypes.void) if (i:=to_imm(x.src[1])) is None else UOp.ins(X86Ops.CMPi, (x.src[0], i), dtypes.void)
+  return flags_ins(X86Ops.CMP, x.src) if (i:=to_imm(x.src[1])) is None else flags_ins(X86Ops.CMPi, (x.src[0], i))
 
 # comparisons that produce masks, the mask has the width of the operands
 def mask(x:UOp) -> UOp:
   dt, v = x.src[0].dtype, UOp.cconst({Ops.CMPLT: 1, Ops.CMPNE: 4, Ops.CMPEQ: 0}[x.op], dtypes.u8)
   return UOp.ins(X86Ops.VCMPSS if dt is dtypes.float32 else X86Ops.VCMPSD, x.src + (v,), dt)
 
-def test_gate(m:UOp) -> UOp: return UOp.ins(X86Ops.CMPi, (m.cast(dtypes.int), UOp.cconst(0, dtypes.i32)), dtypes.void)
+FLAGS = UOp.param(-1, dtypes.uint64, 6, name="flags")
+def flags_ins(op:X86Ops, src:tuple[UOp, ...]) -> UOp: return UOp.ins(op, src+(FLAGS,), dtypes.void)
+def read_flags(x:UOp) -> UOp: return FLAGS.after(x)
+def is_flags(x:UOp) -> bool: return x.without_after is FLAGS
+
+def test_gate(m:UOp) -> UOp: return flags_ins(X86Ops.CMPi, (m.cast(dtypes.int), UOp.cconst(0, dtypes.i32)))
 
 # vinsertps xmm2, xmm0, xmm1, imm
 # inserts any 32 bit element in xmm1 into any position in xmm0 according to immm, result is written to xmm2
@@ -303,14 +308,13 @@ def _xmm_sz(x: UOp) -> X86Ops:
   return X86Ops.VMOVSS
 
 def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]|None:
-  if x.body.arg.code in {X86Ops.CMP, X86Ops.CMPi}: return x, []
-  if x.dtype is dtypes.void: return (x, [x.src[-1], x]) if x.body.arg.code in X86GroupOp.ReadFlags else None
+  if x.dtype is dtypes.void: return None
   constraints = tuple(r.src[0] if r.op is Ops.CAST else r for r in regs(x))
   if constraints[0].op is Ops.STACK: defs = flatten(vreg(next(ctx.vregs), x.dtype, r.src) for r in constraints)
-  elif vdef(x) is not None: return (x, [x.src[-1], x]) if x.body.arg.code in X86GroupOp.ReadFlags else None
+  elif vdef(x) is not None: return None
   else: defs = list(vreg(next(ctx.vregs), x.dtype, XMM if x.dtype in dtypes.floats or x.body.arg.code in XMM_OPS else WGPR))
   ret = UOp.ins(x.body.arg.code, x.src_without_body, x.dtype, *defs)
-  return ret, [ret.src[-1], ret] if x.body.arg.code in X86GroupOp.ReadFlags else [ret]
+  return ret, [ret]
 
 def copy_op(dt:DType) -> X86Ops:
   return {dtypes.float16:X86Ops.VMOVSS, dtypes.float32:X86Ops.VMOVSS, dtypes.float64:X86Ops.VMOVSD, dtypes.bool:X86Ops.MOVZX}.get(dt, X86Ops.MOV)
@@ -320,18 +324,19 @@ def mov_op(s:UOp) -> UOp:
   return UOp.ins(X86Ops.MOVABS if s.dtype in dtypes.int64s else X86Ops.MOVi, (UOp.cconst(s.src[0].val, s.dtype),), s.dtype) if is_imm(s) else s
 
 def load_const(x:UOp) -> UOp:
-  op, n = x.body.arg.code, len(x.src_without_body)
+  op, n = x.body.arg.code, len(tuple(s for s in x.src_without_body if not is_flags(s)))
   # keep the instruction's immediate operand as a constant
   immediate = {n-1} if op in X86GroupOp.Immediate else set()
   # memory addresses are (base, index, displacement, scale), keep their immediate operands constant
   immediate |= {1,2,3} if op in X86GroupOp.WriteMem and n>4 else {2,3,4} if op in X86GroupOp.Rm2nd and n>4 else \
       ({1,2,3} if op in X86GroupOp.Rm1st and n>3 else set())
-  return x.replace(src=(x.body,)+tuple(s if i in immediate and is_imm(s) else mov_op(s) for i,s in enumerate(x.src_without_body)))
+  return x.replace(src=(x.body,)+tuple(s if is_flags(s) or i in immediate and is_imm(s) else mov_op(s) for i,s in enumerate(x.src_without_body)))
 
 isel_matcher = PatternMatcher([
-  (UPat().backedge(UPat(), UPat.var("m", dtypes.bool), name="x"), lambda x,m: UOp.ins(X86Ops.JNE, (x.src[1], x.src[0], test_gate(m)), x.dtype)),
+  (UPat().backedge(UPat(), UPat.var("m", dtypes.bool), name="x"), lambda x,m:
+   UOp.ins(X86Ops.JNE, (x.src[1], x.src[0], read_flags(test_gate(m))), x.dtype)),
   # function abi constraints
-  (UPat(Ops.PARAM), lambda: RDI),
+  (UPat(Ops.PARAM, name="x"), lambda x: x if is_flags(x) else RDI),
   (UPat(Ops.REFPARAM, name="x"), lambda x: x.src[1]),
   # conditional moves between addresses, lea both srcs
   (UPat.var("m").where(UPat((Ops.INDEX, Ops.SHRINK), name="a"), UPat((Ops.INDEX, Ops.SHRINK), name="b")), lambda m,a,b:
@@ -348,12 +353,13 @@ isel_matcher = PatternMatcher([
   (UPat(GroupOp.Comparison, src=(UPat.var("y", (dtypes.float32, dtypes.float64)), UPat()), name="x"), lambda y,x:
    (mask(x).bitcast(dt:=to_int(y.dtype)) & UOp.cconst(1, dt)).cast(dtypes.bool)),
   # conditional moves use materialized boolean values
-  (UPat.var("m", dtypes.bool).where(UPat.var("a"), UPat.var("b")), lambda m,a,b: UOp.ins(X86Ops.CMOVNE, (b, a, test_gate(m)), a.dtype)),
+  (UPat.var("m", dtypes.bool).where(UPat.var("a"), UPat.var("b")), lambda m,a,b:
+   UOp.ins(X86Ops.CMOVNE, (b, a, read_flags(test_gate(m))), a.dtype)),
   # comparisons materialize their result in a register
-  (UPat(Ops.CMPLT, src=(UPat(dtype=dtypes.uints), UPat()), name="x"), lambda x: UOp.ins(X86Ops.SETB, (cmp(x),), x.dtype)),
-  (UPat(Ops.CMPLT, name="x"), lambda x: UOp.ins(X86Ops.SETL, (cmp(x),), x.dtype)),
-  (UPat(Ops.CMPEQ, name="x"), lambda x: UOp.ins(X86Ops.SETE, (cmp(x),), x.dtype)),
-  (UPat(Ops.CMPNE, name="x"), lambda x: UOp.ins(X86Ops.SETNE, (cmp(x),), x.dtype)),
+  (UPat(Ops.CMPLT, src=(UPat(dtype=dtypes.uints), UPat()), name="x"), lambda x: UOp.ins(X86Ops.SETB, (read_flags(cmp(x)),), x.dtype)),
+  (UPat(Ops.CMPLT, name="x"), lambda x: UOp.ins(X86Ops.SETL, (read_flags(cmp(x)),), x.dtype)),
+  (UPat(Ops.CMPEQ, name="x"), lambda x: UOp.ins(X86Ops.SETE, (read_flags(cmp(x)),), x.dtype)),
+  (UPat(Ops.CMPNE, name="x"), lambda x: UOp.ins(X86Ops.SETNE, (read_flags(cmp(x)),), x.dtype)),
   # float unary
   (UPat.var("y", dtypes.float32).sqrt(), lambda y: UOp.ins(X86Ops.VSQRTSS, (y, y), y.dtype)),
   (UPat.var("y", dtypes.float64).sqrt(), lambda y: UOp.ins(X86Ops.VSQRTSD, (y, y), y.dtype)),
@@ -495,8 +501,9 @@ def lower_range(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   if x.dtype is dtypes.void: return x, [x, label(x)]
   bound = x.src[0].without_after
   idx = UOp.ins(X86Ops.MOVi, (unwrap(to_imm(UOp.cconst(0, x.dtype))),), x.dtype, *vreg(next(ctx.vregs), x.dtype, WGPR))
-  cmp = UOp.ins(X86Ops.CMP, (idx, bound), dtypes.void) if (i:=to_imm(bound)) is None else UOp.ins(X86Ops.CMPi, (idx, i), dtypes.void)
-  return idx.after(x), [idx, x, start:=label(x), cmp, UOp.ins(X86Ops.JGE, (start, cmp), dtypes.void)]
+  compare = cmp(idx < bound)
+  flags = read_flags(compare)
+  return idx.after(x), [idx, x, start:=label(x), compare, flags, UOp.ins(X86Ops.JGE, (start, flags), dtypes.void)]
 
 def lower_end(x:UOp, c:UOp) -> tuple[UOp, list[UOp]]:
   inc = UOp.ins(X86Ops.ADDi, (c, unwrap(to_imm(UOp.cconst(1, c.dtype)))), c.dtype, *regs(c.src[0]))
@@ -593,7 +600,7 @@ def encode(x:UOp, opc:int, reg:int|None=None, pp:int=0, sel:int=0, we:int=0) -> 
   # get the encoding structure of the uop
   # when a uop writes to memory it takes the form of a store, dtype is void, no definition
   address:tuple[UOp|None, ...]
-  src = x.src_without_body
+  src = tuple(s for s in x.src_without_body if not is_flags(s))
   if x.body.arg.code in X86GroupOp.WriteMem:
     if len(src) > 4: address, rest = src[:4], src[4:]
     else: address, rest = (x, None, None, None), src
