@@ -74,6 +74,7 @@ class VizData:
 def load_rewrites(data:VizData) -> None:
   assert not data.ctxs and not data.ref_map, "load_rewrites called multiple times"
   active_section:str|None = None
+  section_counts:dict[str, int] = defaultdict(int)
   for i,k in enumerate(data.trace.keys):
     steps:list[dict] = []
     keys = list(k.keys)
@@ -96,10 +97,12 @@ def load_rewrites(data:VizData) -> None:
       ref = len(data.display_ctxs)
       data.display_ctxs.append(ctx)
     else:
-      if section != active_section: data.display_ctxs.append({"name":section, "steps":[], "ki":None})
+      if section != active_section:
+        section_counts[section] += 1
+        data.display_ctxs.append({"name":f"{section} n{section_counts[section]}", "steps":[], "ki":None})
       ref = len(data.display_ctxs)-1
       group = data.display_ctxs[ref]["steps"]
-      group.append(create_step(k.display_name, ("/graph-rewrites", i, 0)))
+      group.append(create_step(k.display_name, ("/graph-rewrites", i, 0), plain=True))
       group.extend({**s, "depth":s["depth"]+1} for s in steps)
     active_section = section
     for key in keys: data.ref_map[key], data.trace_map[key] = ref, i

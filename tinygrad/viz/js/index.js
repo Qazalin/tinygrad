@@ -968,9 +968,11 @@ function appendSteps(root, idx, steps) {
     }
     stack.push(u);
   }
-  for (const l of root.querySelectorAll("ul > ul > p")) {
-    const subrewrites = getSubrewrites(l.parentElement);
-    if (subrewrites.length > 0) { l.appendChild(d3.create("span").text(` (${subrewrites.length})`).node()); l.parentElement.classList.add("has-children"); }
+  for (const u of steps) {
+    const subrewrites = getSubrewrites(u.li);
+    if (subrewrites.length > 0 && !u.plain) {
+      u.li.firstChild.appendChild(d3.create("span").text(` (${subrewrites.length})`).node()); u.li.classList.add("has-children");
+    }
   }
 }
 
