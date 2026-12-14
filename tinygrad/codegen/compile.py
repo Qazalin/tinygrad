@@ -72,7 +72,7 @@ def hcq_compile(linear:UOp, profile:bool) -> UOp:
 
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
-  with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
+  with Context(EMULATED_DTYPES="", VIZ_SECTION="HCQ"): return lower_and_compile(lin, verbose=DEBUG>=3)
 
 def get_targets(u:UOp) -> list[Target]:
   devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None}

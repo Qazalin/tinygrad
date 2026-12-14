@@ -216,6 +216,7 @@ pm_resolve_link = PatternMatcher([
   (UPat(Ops.AFTER, name="a"), resolve_after),
 ])
 
+@Context(VIZ_SECTION="HCQ")
 @rewrite_group(lambda _,input_uops=None,ret=None: f"Link {pluralize('Kernel', len(ret.src))}")
 def link_linear(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
   # link opens the devices the linear uses, opening a device registers its link buffers and rules

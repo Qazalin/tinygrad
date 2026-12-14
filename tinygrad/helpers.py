@@ -279,7 +279,7 @@ def _get_cpu_count() -> int:
 CPU_COUNT = _get_cpu_count()
 NULL_ALLOW_COPYOUT = ContextVar("NULL_ALLOW_COPYOUT", 0)
 # VIZ implies PROFILE, but you can run PROFILE without VIZ
-VIZ = ContextVar("VIZ", 0)
+VIZ, VIZ_SECTION = ContextVar("VIZ", 0), ContextVar("VIZ_SECTION", "")
 # this PARALLEL is for BEAM and compilation, it's currently disabled if you are using VIZ
 # pytest-xdist workers share the CPU budget, and a share of one CPU defaults to no pool. explicit PARALLEL still overrides this default
 _cpu_share = CPU_COUNT // max(1, getenv("PYTEST_XDIST_WORKER_COUNT", 1))
@@ -370,6 +370,7 @@ class TracingKey:
   keys:tuple[Any, ...]=()                # optional keys to search for related traces
   ret:Any=None
   tb:tuple[tuple, ...]|None=field(default_factory=lambda: get_stacktrace(sys._getframe(1)) if VIZ else None)
+  section:str|None=field(default_factory=lambda: VIZ_SECTION.value or None)
 
 class ProfileEvent: pass
 

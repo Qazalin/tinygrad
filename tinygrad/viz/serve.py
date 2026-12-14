@@ -88,7 +88,7 @@ def load_rewrites(data:VizData) -> None:
         lin_idx = None
       if s.name == "View Program": ki = data.trace.uop_fields[data.trace.uop_fields[s.sink][1][0]][2]
     for key in k.keys: data.ref_map[key] = i
-    data.ctxs.append({"name":k.display_name, "steps":steps, "ki":ki})
+    data.ctxs.append({"name":k.display_name, "section":getattr(k, "section", None), "steps":steps, "ki":ki})
 
 # ** get the complete UOp graphs for one rewrite
 
@@ -709,7 +709,15 @@ class Handler(HTTPRequestHandler):
       except FileNotFoundError: status_code = 404
 
     elif url.path == "/ctxs":
-      lst = [{"name":c["name"], "steps":[filter_keys(s) for s in c["steps"]]} for c in data.ctxs]
+      sections = {s:{"name":s, "steps":[]} for c in data.ctxs if (s:=c.get("section")) is not None}
+      lst = list(sections.values())
+      for i,c in enumerate(data.ctxs):
+        steps = [filter_keys(s) for s in c["steps"]]
+        if (section:=c.get("section")) is None: lst.append({"name":c["name"], "steps":steps})
+        else:
+          group = sections[section]["steps"]
+          group.append({"name":c["name"], "query":f"/graph-rewrites?ctx={i}&step=0", "depth":0})
+          group.extend({**s, "depth":s["depth"]+1} for s in steps)
       ret, content_type = json.dumps(lst).encode(), "application/json"
     elif url.path == "/get_profile" and profile_ret: ret, content_type = profile_ret, "application/octet-stream"
     else:
