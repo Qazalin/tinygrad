@@ -73,9 +73,7 @@ class VizData:
 
 def load_rewrites(data:VizData) -> None:
   assert not data.ctxs and not data.ref_map, "load_rewrites called multiple times"
-  section_names = [getattr(k, "section", None) for k in data.trace.keys]
-  sections = {s:i for i,s in enumerate(dict.fromkeys(s for s in section_names if s is not None))}
-  data.display_ctxs.extend({"name":s, "steps":[], "ki":None} for s in sections)
+  active_section:str|None = None
   for i,k in enumerate(data.trace.keys):
     steps:list[dict] = []
     keys = list(k.keys)
@@ -98,10 +96,12 @@ def load_rewrites(data:VizData) -> None:
       ref = len(data.display_ctxs)
       data.display_ctxs.append(ctx)
     else:
-      ref = sections[section]
+      if section != active_section: data.display_ctxs.append({"name":section, "steps":[], "ki":None})
+      ref = len(data.display_ctxs)-1
       group = data.display_ctxs[ref]["steps"]
       group.append(create_step(k.display_name, ("/graph-rewrites", i, 0)))
       group.extend({**s, "depth":s["depth"]+1} for s in steps)
+    active_section = section
     for key in keys: data.ref_map[key], data.trace_map[key] = ref, i
 
 # ** get the complete UOp graphs for one rewrite
