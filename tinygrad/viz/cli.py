@@ -208,7 +208,7 @@ def main(args) -> None:
       if (debug_steps:=query is None or matches(ansistrip(k["name"]), query)): print(emit(k, to_str=fmt_row))
       if k["ref"] is not None and k["ref"] not in seen_refs:
         seen_refs.add(k["ref"])
-        for i,s in enumerate(viz_data.ctxs[k["ref"]]["steps"]):
+        for i,s in enumerate(viz_data.display_ctxs[k["ref"]]["steps"]):
           if debug_steps:
             if DEBUG >= 3 and s["name"] == "View Base AST": print_step(s)
             if DEBUG >= 4 and s["name"] == "View Source": print_step(s)

@@ -379,7 +379,7 @@ class TestVizIntegration(unittest.TestCase):
     call_nodes = [n for n in graph.values() if n["label"].startswith("CALL")]
     for i,n in enumerate(call_nodes):
       assert n["ref"] is not None
-      self.assertEqual(lst[n["ref"]]["name"], kernel_name)
+      self.assertEqual(viz.data.display_ctxs[n["ref"]]["name"], kernel_name)
       assert kernel_name[i] in n["label"], f"CALL must contain kernel name, got {n['label']}"
     # UOp addrspace is colored
     for u in graph.values():

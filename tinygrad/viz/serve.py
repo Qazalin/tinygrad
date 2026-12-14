@@ -64,21 +64,27 @@ def create_step(name:str, query:tuple[str, int, int], data=None, depth:int=0, **
 class VizData:
   trace:RewriteTrace = field(default_factory=lambda: RewriteTrace([], [], {}))
   ctxs:list[dict] = field(default_factory=list)
+  display_ctxs:list[dict] = field(default_factory=list)
   ref_map:dict[Any, int] = field(default_factory=dict)
+  trace_map:dict[Any, int] = field(default_factory=dict)
   all_uops:dict[int, UOp] = field(default_factory=dict)
 
 # ** load all saved rewrites
 
 def load_rewrites(data:VizData) -> None:
   assert not data.ctxs and not data.ref_map, "load_rewrites called multiple times"
+  section_names = [getattr(k, "section", None) for k in data.trace.keys]
+  sections = {s:i for i,s in enumerate(dict.fromkeys(s for s in section_names if s is not None))}
+  data.display_ctxs.extend({"name":s, "steps":[], "ki":None} for s in sections)
   for i,k in enumerate(data.trace.keys):
     steps:list[dict] = []
+    keys = list(k.keys)
     ki:KernelInfo|None = None
     lin_idx:int|None = None
     for j,s in enumerate(rewrites:=data.trace.rewrites[i]):
       steps.append(create_step(s.name, ("/graph-rewrites", i, j), loc=s.loc, match_count=len(s.matches), code_line=printable(s.loc),
                                trace=k.tb if j==0 else None, depth=s.depth))
-      if s.name == "View Base AST": data.ref_map[canonicalize_ast(_reconstruct(data, s.sink))] = i
+      if s.name == "View Base AST": keys.append(canonicalize_ast(_reconstruct(data, s.sink)))
       # get source and binary from Ops.PROGRAM
       if s.name == "linearize/render": lin_idx, depth = j, s.depth
       if lin_idx is not None and (j+1 == len(rewrites) or rewrites[j+1].depth <= depth):
@@ -87,8 +93,16 @@ def load_rewrites(data:VizData) -> None:
         steps.append(create_step("View Disassembly", ("/asm", i, len(steps)), (k.ret, lin_idx), depth=depth))
         lin_idx = None
       if s.name == "View Program": ki = data.trace.uop_fields[data.trace.uop_fields[s.sink][1][0]][2]
-    for key in k.keys: data.ref_map[key] = i
-    data.ctxs.append({"name":k.display_name, "section":getattr(k, "section", None), "steps":steps, "ki":ki})
+    data.ctxs.append(ctx:={"name":k.display_name, "steps":steps, "ki":ki})
+    if (section:=getattr(k, "section", None)) is None:
+      ref = len(data.display_ctxs)
+      data.display_ctxs.append(ctx)
+    else:
+      ref = sections[section]
+      group = data.display_ctxs[ref]["steps"]
+      group.append(create_step(k.display_name, ("/graph-rewrites", i, 0)))
+      group.extend({**s, "depth":s["depth"]+1} for s in steps)
+    for key in keys: data.ref_map[key], data.trace_map[key] = ref, i
 
 # ** get the complete UOp graphs for one rewrite
 
@@ -113,7 +127,7 @@ def tokenize_uir(data:VizData, root:UOp) -> list[dict]:
   lines = [[{"st":s, **refs.get(s, {})} for s in re.split(r"""(%\d+\b|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")""", line) if s]
            for line in render_uir(root).split("\n")]
   for u,line in zip(nodes, lines):
-    if u.op is Ops.CALL and (ref:=data.ref_map.get(canonicalize_ast(u.body))) is not None:
+    if u.op is Ops.CALL and (ref:=data.trace_map.get(canonicalize_ast(u.body))) is not None:
       line.append({"st":f" # {fmt_colored(data.ctxs[ref]['name'])}"})
   return [t for i,line in enumerate(lines) for t in ([{"st":"\n"}] if i else [])+line]
 
@@ -154,8 +168,10 @@ def uop_to_json(data:VizData, x:UOp) -> dict[int, dict]:
       if u._shape is not None:
         label.append(shape_to_str(u.shape))
       if u.op is Ops.CALL:
-        ref = data.ref_map.get(canonicalize_ast(u.body))
-        name = fmt_colored(data.ctxs[ref]["name"]) if ref is not None else u.body.arg.code if u.body.op is Ops.NATIVE else ""
+        key = canonicalize_ast(u.body)
+        ref = data.ref_map.get(key)
+        name = fmt_colored(data.ctxs[trace_ref]["name"]) if (trace_ref:=data.trace_map.get(key)) is not None \
+          else u.body.arg.code if u.body.op is Ops.NATIVE else ""
         label += [u.body.key.hex()[:8], f"{u.body.op.name} {name}"]
       if u.op in {Ops.INDEX, Ops.STAGE}:
         if len(u.src) > 1:
@@ -247,8 +263,9 @@ def timeline_layout(data:VizData, dev_events:list[tuple[int, int, float, DevEven
     if isinstance(e, ProfilePointEvent) or dur == 0: continue
     name, key = e.name, None
     fmt:dict = {}
-    if (ref:=data.ref_map.get(e.profile_key)) is not None and ref < len(data.ctxs):
-      name = data.ctxs[ref]["name"]
+    ref = data.ref_map.get(e.profile_key)
+    if (trace_ref:=data.trace_map.get(e.profile_key)) is not None:
+      name = data.ctxs[trace_ref]["name"]
       if e.profile_key is not None and (queue:=pending.get(e.profile_key)):
         key = (ei:=queue.popleft()).key
         fmt = {k:int(v/(dur*1e-6)) for k,v in zip(("FLOPS", "B/s mem", "B/s lds"), ei.arg["estimates"])}
@@ -359,7 +376,7 @@ def load_amd_counters(data:VizData, profile:list) -> None:
   run_number = {n:0 for n,_ in counter_events}
   for (k, tag),v in counter_events.items():
     # use the colored name if it exists
-    name = data.ctxs[r]["ki"].name if (r:=data.ref_map.get(unwrap(prg_events[k].profile_key))) is not None else prg_events[k].name
+    name = data.ctxs[r]["ki"].name if (r:=data.trace_map.get(unwrap(prg_events[k].profile_key))) is not None else prg_events[k].name
     run_number[k] += 1
     steps:list[dict] = []
     if (pmc:=v.get("ProfilePMCEvent")):
@@ -709,15 +726,7 @@ class Handler(HTTPRequestHandler):
       except FileNotFoundError: status_code = 404
 
     elif url.path == "/ctxs":
-      sections = {s:{"name":s, "steps":[]} for c in data.ctxs if (s:=c.get("section")) is not None}
-      lst = list(sections.values())
-      for i,c in enumerate(data.ctxs):
-        steps = [filter_keys(s) for s in c["steps"]]
-        if (section:=c.get("section")) is None: lst.append({"name":c["name"], "steps":steps})
-        else:
-          group = sections[section]["steps"]
-          group.append({"name":c["name"], "query":f"/graph-rewrites?ctx={i}&step=0", "depth":0})
-          group.extend({**s, "depth":s["depth"]+1} for s in steps)
+      lst = [{"name":c["name"], "steps":[filter_keys(s) for s in c["steps"]]} for c in data.display_ctxs]
       ret, content_type = json.dumps(lst).encode(), "application/json"
     elif url.path == "/get_profile" and profile_ret: ret, content_type = profile_ret, "application/octet-stream"
     else:
