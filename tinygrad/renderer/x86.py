@@ -254,7 +254,7 @@ def idiv(x:UOp) -> UOp:
   ext = [] if x.dtype in dtypes.int8s else [pin(val, (RDX,))]
   dividend_dtype = dtypes.int16 if x.dtype in dtypes.int8s else x.dtype
   dividend = pin(x.src[0].cast(dividend_dtype), (RAX,))
-  defs = (reg_req((RAX,)),) + ((reg_req((RDX,)),) if ext else ())
+  defs = (RAX,) + ((RDX,) if ext else ())
   divisor = pin(x.src[1], tuple(r for r in WGPR if r not in (RAX, RDX)))
   idiv = UOp.ins(op, (dividend, divisor) + tuple(ext), x.dtype, *defs)
   # this move "cleanses" the register constraints (rax/rdx) of idiv
