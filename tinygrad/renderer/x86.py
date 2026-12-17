@@ -274,7 +274,7 @@ def fold_address(x:UOp) -> tuple[UOp, UOp, UOp, UOp]:
   if is_imm(idx):
     v = idx.src[0].val
     if dtypes.i32.min <= (disp:=v*scale) <= dtypes.i32.max: return (base, UOp.cconst(0, dtypes.u64), _disp(disp), sz)
-    return (base, mov_op(UOp.cconst(v, dtypes.i64 if v < 0 else dtypes.u64)), _disp(0), sz)
+    return (base, mov_const(UOp.cconst(v, dtypes.i64 if v < 0 else dtypes.u64)), _disp(0), sz)
   return (base, _cast(idx), _disp(0), sz)
 
 def lea(x:UOp) -> UOp: return UOp.ins(X86Ops.LEA, fold_address(x), dtypes.uint64)
@@ -307,9 +307,7 @@ def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
 def copy_op(dt:DType) -> X86Ops:
   return {dtypes.float16:X86Ops.VMOVSS, dtypes.float32:X86Ops.VMOVSS, dtypes.float64:X86Ops.VMOVSD, dtypes.bool:X86Ops.MOVZX}.get(dt, X86Ops.MOV)
 
-def mov_op(s:UOp) -> UOp:
-  if s.op is Ops.AFTER: return s.replace(src=(mov_op(s.src[0]),)+s.src[1:])
-  return UOp.ins(X86Ops.MOVABS if s.dtype in dtypes.int64s else X86Ops.MOVi, (UOp.cconst(s.src[0].val, s.dtype),), s.dtype) if is_imm(s) else s
+def mov_const(s:UOp) -> UOp: return UOp.ins(X86Ops.MOVABS if s.dtype in dtypes.int64s else X86Ops.MOVi, (s,), s.dtype)
 
 def load_const(x:UOp) -> UOp:
   op, n = x.body.arg.code, len(x.src_without_body)
@@ -318,7 +316,7 @@ def load_const(x:UOp) -> UOp:
   # memory addresses are (base, index, displacement, scale), keep their immediate operands constant
   immediate |= {1,2,3} if op in X86GroupOp.WriteMem and n>4 else {2,3,4} if op in X86GroupOp.Rm2nd and n>4 else \
       ({1,2,3} if op in X86GroupOp.Rm1st and n>3 else set())
-  return x.replace(src=(x.body,)+tuple(s if i in immediate and is_imm(s) else mov_op(s) for i,s in enumerate(x.src_without_body)))
+  return x.replace(src=(x.body,)+tuple(s if i in immediate or not is_imm(s) else mov_const(s) for i,s in enumerate(x.src_without_body)))
 
 isel_matcher = PatternMatcher([
   (UPat().backedge(UPat(), UPat.var("m", dtypes.bool), name="x"), lambda x,m: UOp.ins(X86Ops.JNE, (x.src[1], x.src[0], test_gate(m)), x.dtype)),
@@ -443,7 +441,8 @@ isel_matcher = PatternMatcher([
    UOp.ins(X86Ops.MOVm, fold_address(a) + (b,), x.dtype) if (i:=to_imm(b)) is None else UOp.ins(X86Ops.MOVi, fold_address(a) + (i,), x.dtype)),
   # a const loop bound that is not an imm32 is moved to a register
   (UPat(Ops.RANGE, src=(UPat.var("b"),), name="x"), lambda x,b:
-   x.replace(src=(mov_op(b),)) if is_imm(v:=b.without_after) and to_imm(v) is None else None),
+   x.replace(src=(b.replace(src=(mov_const(v),)+b.src[1:]) if b.op is Ops.AFTER else mov_const(v),))
+   if is_imm(v:=b.without_after) and to_imm(v) is None else None),
   # move const to registers for instructions that don't support immediate operands
   (UPat(Ops.CALL, name="x"), load_const),
 ])
