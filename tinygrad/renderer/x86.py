@@ -209,7 +209,9 @@ def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp: return UOp.stac
 def regbuf_reg(x:UOp) -> UOp: return x if x in physical_regs else vreg(x.arg.slot, x.dtype, XMM if x.dtype in dtypes.floats else WGPR)
 
 # a value moved into a register constrained to cons
-def pin(x:UOp, cons:tuple[UOp, ...]) -> UOp: return UOp.ins(X86Ops.MOV, (x,), x.dtype, UOp.stack(*cons))
+def pin(x:UOp, cons:tuple[UOp, ...]=()) -> UOp:
+  if is_imm(x): return UOp.ins(X86Ops.MOVABS if x.dtype in dtypes.int64s else X86Ops.MOVi, (x,), x.dtype)
+  return UOp.ins(X86Ops.MOV, (x,), x.dtype, UOp.stack(*cons))
 def to_int(dt:DType): return {dtypes.float16: dtypes.int16, dtypes.float32: dtypes.int32, dtypes.float64: dtypes.int64}[dt]
 def is_imm(x:UOp) -> bool: return x.op is Ops.CAST and x.src[0].op is Ops.CONST and x.dtype not in dtypes.floats
 def to_imm(c:UOp) -> UOp|None:
@@ -274,7 +276,7 @@ def fold_address(x:UOp) -> tuple[UOp, UOp, UOp, UOp]:
   if is_imm(idx):
     v = idx.src[0].val
     if dtypes.i32.min <= (disp:=v*scale) <= dtypes.i32.max: return (base, UOp.cconst(0, dtypes.u64), _disp(disp), sz)
-    return (base, mov_const(UOp.cconst(v, dtypes.i64 if v < 0 else dtypes.u64)), _disp(0), sz)
+    return (base, pin(UOp.cconst(v, dtypes.i64 if v < 0 else dtypes.u64)), _disp(0), sz)
   return (base, _cast(idx), _disp(0), sz)
 
 def lea(x:UOp) -> UOp: return UOp.ins(X86Ops.LEA, fold_address(x), dtypes.uint64)
@@ -307,8 +309,6 @@ def alloc_vregs(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
 def copy_op(dt:DType) -> X86Ops:
   return {dtypes.float16:X86Ops.VMOVSS, dtypes.float32:X86Ops.VMOVSS, dtypes.float64:X86Ops.VMOVSD, dtypes.bool:X86Ops.MOVZX}.get(dt, X86Ops.MOV)
 
-def mov_const(s:UOp) -> UOp: return UOp.ins(X86Ops.MOVABS if s.dtype in dtypes.int64s else X86Ops.MOVi, (s,), s.dtype)
-
 def load_const(x:UOp) -> UOp:
   op, n = x.body.arg.code, len(x.src_without_body)
   # keep the instruction's immediate operand as a constant
@@ -316,7 +316,7 @@ def load_const(x:UOp) -> UOp:
   # memory addresses are (base, index, displacement, scale), keep their immediate operands constant
   immediate |= {1,2,3} if op in X86GroupOp.WriteMem and n>4 else {2,3,4} if op in X86GroupOp.Rm2nd and n>4 else \
       ({1,2,3} if op in X86GroupOp.Rm1st and n>3 else set())
-  return x.replace(src=(x.body,)+tuple(s if i in immediate or not is_imm(s) else mov_const(s) for i,s in enumerate(x.src_without_body)))
+  return x.replace(src=(x.body,)+tuple(s if i in immediate or not is_imm(s) else pin(s) for i,s in enumerate(x.src_without_body)))
 
 isel_matcher = PatternMatcher([
   (UPat().backedge(UPat(), UPat.var("m", dtypes.bool), name="x"), lambda x,m: UOp.ins(X86Ops.JNE, (x.src[1], x.src[0], test_gate(m)), x.dtype)),
@@ -440,8 +440,7 @@ isel_matcher = PatternMatcher([
    UOp.ins(X86Ops[_xmm_sz(b).name+"m"], fold_address(a) + (b,), x.dtype) if b.max_numel() > 1 else
    UOp.ins(X86Ops.MOVm, fold_address(a) + (b,), x.dtype) if (i:=to_imm(b)) is None else UOp.ins(X86Ops.MOVi, fold_address(a) + (i,), x.dtype)),
   # a const loop bound that is not an imm32 is moved to a register
-  (UPat(Ops.RANGE, src=(UPat.var("b"),), name="x"), lambda x,b:
-   x.replace(src=(b.replace(src=(mov_const(v),)+b.src[1:]) if b.op is Ops.AFTER else mov_const(v),))
+  (UPat(Ops.RANGE, src=(UPat.var("b"),), name="x"), lambda x,b: x.replace(src=(b.replace(src=(pin(v),)+b.src[1:]) if b.op is Ops.AFTER else pin(v),))
    if is_imm(v:=b.without_after) and to_imm(v) is None else None),
   # move const to registers for instructions that don't support immediate operands
   (UPat(Ops.CALL, name="x"), load_const),
